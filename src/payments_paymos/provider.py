@@ -829,7 +829,11 @@ class PaymosProvider(BasicProvider):
                         )
                     )
 
-        # Always inspect event.data.payment when present (both paid >= expected and crypto currency match).
+        # Always inspect event.data.payment when present:
+        # - Validate decimal syntax on expected / paid / paid_amount / received.
+        # - For invoice.paid_over, require strict paid >= expected (and >= payment_total when order absent).
+        # - For invoice.paid, allow Paymos merchant underpayment tolerance (0..2%, default 0.1%, floor 0.98x)
+        #   while still enforcing strict order.amount >= payment_total (or payment.expected >= payment_total when order absent).
         pay_obj = event.data.get("payment")
         if pay_obj is not None:
             if not isinstance(pay_obj, dict):
@@ -840,6 +844,12 @@ class PaymosProvider(BasicProvider):
                         "Webhook event payment field must be a JSON object.",
                     )
                 )
+
+            min_paid_ratio = (
+                Decimal("1.00")
+                if event.event_type == "invoice.paid_over"
+                else Decimal("0.98")
+            )
 
             raw_expected = pay_obj.get("expected")
             expected_dec: Decimal | None = None
@@ -865,7 +875,7 @@ class PaymosProvider(BasicProvider):
                                 "Webhook payment amount must be a positive decimal string.",
                             )
                         )
-                    if expected_dec is not None and Decimal(raw_paid) < expected_dec:
+                    if expected_dec is not None and Decimal(raw_paid) < expected_dec * min_paid_ratio:
                         return django_problem_response(
                             build_problem_details(
                                 400,
@@ -886,7 +896,15 @@ class PaymosProvider(BasicProvider):
                             )
                         )
                 if isinstance(pay_cur, str) and pay_cur.upper() == payment_cur:
-                    for key in ("paid", "paid_amount", "received", "expected"):
+                    if expected_dec is not None and expected_dec < payment_total:
+                        return django_problem_response(
+                            build_problem_details(
+                                400,
+                                "amount_mismatch",
+                                "Webhook expected amount is less than the expected payment total.",
+                            )
+                        )
+                    for key in ("paid", "paid_amount", "received"):
                         raw_amt = pay_obj.get(key)
                         if raw_amt is not None:
                             if not is_valid_decimal_amount(raw_amt):
@@ -897,7 +915,7 @@ class PaymosProvider(BasicProvider):
                                         "Webhook payment amount must be a positive decimal string.",
                                     )
                                 )
-                            if Decimal(raw_amt) < payment_total:
+                            if Decimal(raw_amt) < payment_total * min_paid_ratio:
                                 return django_problem_response(
                                     build_problem_details(
                                         400,

@@ -19,11 +19,11 @@ from payments_paymos import (
 )
 
 CONTRACT_PATH = Path(__file__).parent / "fixtures" / "contract.json"
-EXPECTED_CONTRACT_SHA256 = "1b9634a0455c6af096d8baf744bf6e39b2eccb28f59f14100f132d47e5906dee"
+EXPECTED_CONTRACT_SHA256 = "d1f162106fe7583f1843b197f37bc652bc36513d619b1eafef6dc38f5a7bf975"
 
 
 def _load_contract() -> dict[str, Any]:
-    raw_bytes = CONTRACT_PATH.read_bytes()
+    raw_bytes = CONTRACT_PATH.read_bytes().replace(b"\r\n", b"\n")
     actual_sha = hashlib.sha256(raw_bytes).hexdigest()
     assert actual_sha == EXPECTED_CONTRACT_SHA256, (
         f"contract.json SHA-256 mismatch: {actual_sha} != {EXPECTED_CONTRACT_SHA256}"

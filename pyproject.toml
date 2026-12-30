@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "django-payments-paymos"
-version = "1.0.0"
+version = "1.0.1"
 description = "Hardened Paymos Hosted Checkout & webhook payment backend for django-payments (4 stablecoins + gold-backed XAUT across 13 mainnet deposit networks)"
 readme = "README.md"
 license = "MIT"

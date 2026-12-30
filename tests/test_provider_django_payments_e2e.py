@@ -1528,3 +1528,189 @@ def test_audit_r2_m2_get_form_rejects_non_boolean_is_test() -> None:
         assert exc_info.value.code == "environment_mismatch"
         payment.refresh_from_db()
         assert payment.transaction_id == ""
+
+
+def test_d8_02_underpayment_tolerance_accepted_on_invoice_paid_and_strict_on_paid_over() -> None:
+    """[D8-02] Accept tolerance-settled invoice.paid (0-2%, default 0.1%) while enforcing strict order.amount/expected and strict paid_over."""
+    rf = RequestFactory()
+    provider = _make_provider()
+
+    # 1. Fiat order (100.00 USD) settled with 0.1% default tolerance (paid=99.90 vs expected=100.00 USDT) -> 200 CONFIRMED
+    p_tol_01 = Payment.objects.create(
+        variant="paymos",
+        total=Decimal("100.00"),
+        currency="USD",
+        transaction_id="inv_d802_tol01",
+        status=PaymentStatus.WAITING,
+    )
+    resp_01 = provider.process_data(
+        p_tol_01,
+        _signed_post_request(
+            rf,
+            f"/payments/process/{p_tol_01.token}/",
+            {
+                "event_id": "evt_d802_tol01",
+                "event_type": "invoice.paid",
+                "version": 1,
+                "occurred_at": NOW,
+                "data": {
+                    "invoice_id": "inv_d802_tol01",
+                    "status": "paid",
+                    "is_test": True,
+                    "order": {"amount": "100.00", "currency": "USD"},
+                    "payment": {"currency": "USDT", "expected": "100.00", "paid": "99.90"},
+                },
+            },
+        ),
+    )
+    assert resp_01.status_code == 200
+    p_tol_01.refresh_from_db()
+    assert p_tol_01.status == PaymentStatus.CONFIRMED
+    assert p_tol_01.captured_amount == Decimal("100.00")
+
+    # 2. Crypto invoice without order object settled within 2% tolerance (expected=100.00, paid=98.00) -> 200 CONFIRMED
+    p_tol_2 = Payment.objects.create(
+        variant="paymos",
+        total=Decimal("100.00"),
+        currency="USDT",
+        transaction_id="inv_d802_tol2",
+        status=PaymentStatus.WAITING,
+    )
+    resp_2 = provider.process_data(
+        p_tol_2,
+        _signed_post_request(
+            rf,
+            f"/payments/process/{p_tol_2.token}/",
+            {
+                "event_id": "evt_d802_tol2",
+                "event_type": "invoice.paid",
+                "version": 1,
+                "occurred_at": NOW,
+                "data": {
+                    "invoice_id": "inv_d802_tol2",
+                    "status": "paid",
+                    "is_test": True,
+                    "payment": {"currency": "USDT", "expected": "100.00", "paid": "98.00"},
+                },
+            },
+        ),
+    )
+    assert resp_2.status_code == 200
+    p_tol_2.refresh_from_db()
+    assert p_tol_2.status == PaymentStatus.CONFIRMED
+
+    # 3. Beyond 2% max Paymos tolerance (paid=97.99 vs expected=100.00) -> 400 amount_mismatch
+    p_over_tol = Payment.objects.create(
+        variant="paymos",
+        total=Decimal("100.00"),
+        currency="USD",
+        transaction_id="inv_d802_short",
+        status=PaymentStatus.WAITING,
+    )
+    resp_short = provider.process_data(
+        p_over_tol,
+        _signed_post_request(
+            rf,
+            f"/payments/process/{p_over_tol.token}/",
+            {
+                "event_id": "evt_d802_short",
+                "event_type": "invoice.paid",
+                "version": 1,
+                "occurred_at": NOW,
+                "data": {
+                    "invoice_id": "inv_d802_short",
+                    "status": "paid",
+                    "is_test": True,
+                    "order": {"amount": "100.00", "currency": "USD"},
+                    "payment": {"currency": "USDT", "expected": "100.00", "paid": "97.99"},
+                },
+            },
+        ),
+    )
+    assert resp_short.status_code == 400
+    assert json.loads(resp_short.content.decode("utf-8"))["code"] == "amount_mismatch"
+
+    # 4. Strict payment.expected >= payment.total when order absent (expected=99.90 < 100.00) -> 400 amount_mismatch
+    p_exp_short = Payment.objects.create(
+        variant="paymos",
+        total=Decimal("100.00"),
+        currency="USDT",
+        transaction_id="inv_d802_expshort",
+        status=PaymentStatus.WAITING,
+    )
+    resp_exp_short = provider.process_data(
+        p_exp_short,
+        _signed_post_request(
+            rf,
+            f"/payments/process/{p_exp_short.token}/",
+            {
+                "event_id": "evt_d802_expshort",
+                "event_type": "invoice.paid",
+                "version": 1,
+                "occurred_at": NOW,
+                "data": {
+                    "invoice_id": "inv_d802_expshort",
+                    "status": "paid",
+                    "is_test": True,
+                    "payment": {"currency": "USDT", "expected": "99.90", "paid": "99.90"},
+                },
+            },
+        ),
+    )
+    assert resp_exp_short.status_code == 400
+    assert json.loads(resp_exp_short.content.decode("utf-8"))["code"] == "amount_mismatch"
+
+    # 5. invoice.paid_over STILL enforces strict paid >= expected (99.90 < 100.00 -> 400 amount_mismatch)
+    p_paid_over = Payment.objects.create(
+        variant="paymos",
+        total=Decimal("100.00"),
+        currency="USD",
+        transaction_id="inv_d802_over",
+        status=PaymentStatus.WAITING,
+    )
+    resp_over_short = provider.process_data(
+        p_paid_over,
+        _signed_post_request(
+            rf,
+            f"/payments/process/{p_paid_over.token}/",
+            {
+                "event_id": "evt_d802_over_short",
+                "event_type": "invoice.paid_over",
+                "version": 1,
+                "occurred_at": NOW,
+                "data": {
+                    "invoice_id": "inv_d802_over",
+                    "status": "paid_over",
+                    "is_test": True,
+                    "order": {"amount": "100.00", "currency": "USD"},
+                    "payment": {"currency": "USDT", "expected": "100.00", "paid": "99.90"},
+                },
+            },
+        ),
+    )
+    assert resp_over_short.status_code == 400
+    assert json.loads(resp_over_short.content.decode("utf-8"))["code"] == "amount_mismatch"
+
+    # 6. Malformed paid syntax still returns 400 invalid_payload
+    resp_bad_syntax = provider.process_data(
+        p_paid_over,
+        _signed_post_request(
+            rf,
+            f"/payments/process/{p_paid_over.token}/",
+            {
+                "event_id": "evt_d802_bad_syntax",
+                "event_type": "invoice.paid",
+                "version": 1,
+                "occurred_at": NOW,
+                "data": {
+                    "invoice_id": "inv_d802_over",
+                    "status": "paid",
+                    "is_test": True,
+                    "order": {"amount": "100.00", "currency": "USD"},
+                    "payment": {"currency": "USDT", "expected": "100.00", "paid": "not-a-decimal"},
+                },
+            },
+        ),
+    )
+    assert resp_bad_syntax.status_code == 400
+    assert json.loads(resp_bad_syntax.content.decode("utf-8"))["code"] == "invalid_payload"
