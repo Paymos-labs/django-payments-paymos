@@ -1326,6 +1326,16 @@ class PaymosProvider(BasicProvider):
         notes.append(sanitize_for_display(note, self._active_secrets())[:300])
         extra["paymos_audit_notes"] = notes[-_MAX_AUDIT_NOTES:]
 
+    def _assert_stored_environment_matches(self, extra: dict[str, Any]) -> None:
+        stored_env = extra.get("paymos_environment")
+        if stored_env is None or stored_env == "":
+            return
+        if not isinstance(stored_env, str) or stored_env.strip() != self.environment.value:
+            raise PaymentError(
+                "Stored payment environment does not match configured Paymos API key environment.",
+                code="environment_mismatch",
+            )
+
     def refund(
         self,
         payment: Any,
@@ -1361,6 +1371,15 @@ class PaymosProvider(BasicProvider):
             raise PaymentError(
                 "Refund mode must be 'full' or 'overpayment'.",
                 code="invalid_refund_mode",
+            )
+
+        extra = _load_extra_data(payment)
+        self._assert_stored_environment_matches(extra)
+
+        if mode == "full" and str(extra.get("paymos_invoice_status") or "").strip().lower() == "paid_over":
+            raise PaymentError(
+                "Overpaid invoices cannot be refunded in 'full' mode; use 'overpayment' or reconcile manually.",
+                code="paid_over_full_refund_unsupported",
             )
 
         if amount is not None:
@@ -1457,7 +1476,6 @@ class PaymosProvider(BasicProvider):
                 code="invalid_gateway_response",
             )
 
-        extra = _load_extra_data(payment)
         extra["paymos_refund_withdrawal_id"] = str(refund_resp.get("withdrawal_id", ""))
         extra["paymos_refund_mode"] = str(resp_mode)
         extra["paymos_refund_status"] = str(refund_resp.get("status", "created"))
@@ -1491,6 +1509,9 @@ class PaymosProvider(BasicProvider):
                 code="invoice_cannot_be_cancelled",
             )
 
+        extra = _load_extra_data(payment)
+        self._assert_stored_environment_matches(extra)
+
         try:
             resp = self._client.cancel_invoice(clean_invoice_id, reason)
         except PaymosApiError as exc:
@@ -1506,7 +1527,6 @@ class PaymosProvider(BasicProvider):
                 gateway_message=sanitize_for_display(str(exc), self._active_secrets()),
             ) from exc
 
-        extra = _load_extra_data(payment)
         extra["paymos_invoice_status"] = str(resp.get("status", "cancelled"))
         _save_extra_data(payment, extra)
         payment.save(update_fields=["extra_data"])

@@ -1714,3 +1714,163 @@ def test_d8_02_underpayment_tolerance_accepted_on_invoice_paid_and_strict_on_pai
     )
     assert resp_bad_syntax.status_code == 400
     assert json.loads(resp_bad_syntax.content.decode("utf-8"))["code"] == "invalid_payload"
+
+
+def test_refund_and_cancel_reject_cross_environment_payments_before_network_call() -> None:
+    """Stored paymos_environment mismatch fails closed in refund(), cancel(), and release() with 0 HTTP calls."""
+    http_calls: list[tuple[str, str]] = []
+
+    def _fail_if_called(method, url, headers, body, timeout_seconds, max_response_bytes):
+        http_calls.append((method, url))
+        raise AssertionError(f"Unexpected outbound HTTP call: {method} {url}")
+
+    sandbox_provider = _make_provider(transport=_fail_if_called)
+    live_provider = _make_provider(
+        api_key="pk_" + "live_" + "envguard",
+        api_secret="sk_" + "live_" + "envguard",
+        transport=_fail_if_called,
+    )
+
+    # 1. Sandbox payment under Live provider -> refund() and cancel() rejected with 0 HTTP calls
+    p_sbx_confirmed = Payment.objects.create(
+        variant="paymos",
+        total=Decimal("50.00"),
+        currency="USD",
+        transaction_id="inv_sbx_ref_1",
+        status=PaymentStatus.CONFIRMED,
+        captured_amount=Decimal("50.00"),
+        extra_data=json.dumps({"paymos_environment": "sandbox", "paymos_invoice_status": "paid"}),
+    )
+    with pytest.raises(PaymentError) as exc_ref_live:
+        live_provider.refund(p_sbx_confirmed)
+    assert exc_ref_live.value.code == "environment_mismatch"
+
+    p_sbx_waiting = Payment.objects.create(
+        variant="paymos",
+        total=Decimal("50.00"),
+        currency="USD",
+        transaction_id="inv_sbx_canc_1",
+        status=PaymentStatus.WAITING,
+        extra_data=json.dumps({"paymos_environment": "sandbox"}),
+    )
+    with pytest.raises(PaymentError) as exc_canc_live:
+        live_provider.cancel(p_sbx_waiting)
+    assert exc_canc_live.value.code == "environment_mismatch"
+
+    # 2. Live payment under Sandbox provider -> refund(), cancel(), and release() rejected with 0 HTTP calls
+    p_live_confirmed = Payment.objects.create(
+        variant="paymos",
+        total=Decimal("50.00"),
+        currency="USD",
+        transaction_id="inv_live_ref_1",
+        status=PaymentStatus.CONFIRMED,
+        captured_amount=Decimal("50.00"),
+        extra_data=json.dumps({"paymos_environment": "live", "paymos_invoice_status": "paid"}),
+    )
+    with pytest.raises(PaymentError) as exc_ref_sbx:
+        sandbox_provider.refund(p_live_confirmed)
+    assert exc_ref_sbx.value.code == "environment_mismatch"
+
+    p_live_waiting = Payment.objects.create(
+        variant="paymos",
+        total=Decimal("50.00"),
+        currency="USD",
+        transaction_id="inv_live_canc_1",
+        status=PaymentStatus.WAITING,
+        extra_data=json.dumps({"paymos_environment": "live"}),
+    )
+    with pytest.raises(PaymentError) as exc_canc_sbx:
+        sandbox_provider.cancel(p_live_waiting)
+    assert exc_canc_sbx.value.code == "environment_mismatch"
+
+    with pytest.raises(PaymentError) as exc_rel_sbx:
+        sandbox_provider.release(p_live_waiting)
+    assert exc_rel_sbx.value.code == "environment_mismatch"
+
+    assert http_calls == []
+
+
+def test_paid_over_webhook_blocks_full_refund_and_allows_overpayment_refund_e2e() -> None:
+    """Real invoice.paid_over webhook populates paymos_invoice_status='paid_over'; mode='full' fails closed while mode='overpayment' works."""
+    rf = RequestFactory()
+    refund_requests: list[dict[str, Any]] = []
+
+    def _transport(method, url, headers, body, timeout_seconds, max_response_bytes):
+        parsed = json.loads(body.decode("utf-8")) if body else {}
+        refund_requests.append({"method": method, "url": url, "body": parsed})
+        return PaymosHttpResponse(
+            status=201,
+            body=json.dumps(
+                {
+                    "withdrawal_id": "wdr_overpay_e2e_1",
+                    "invoice_id": parsed["invoice_id"],
+                    "mode": parsed["mode"],
+                    "amount": "5.00",
+                    "currency": "USDT",
+                    "network": "TRC20",
+                    "status": "created",
+                    "type": "refund",
+                    "is_test": True,
+                }
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+
+    provider = _make_provider(transport=_transport)
+    PROVIDER_CACHE["paymos"] = provider
+
+    payment = Payment.objects.create(
+        variant="paymos",
+        total=Decimal("100.00"),
+        currency="USD",
+        transaction_id="inv_paid_over_e2e_1",
+        status=PaymentStatus.WAITING,
+        extra_data=json.dumps({"paymos_environment": "sandbox"}),
+    )
+
+    # 1. Deliver a real signed invoice.paid_over webhook through process_data()
+    req_paid_over = _signed_post_request(
+        rf,
+        f"/payments/process/{payment.token}/",
+        {
+            "event_id": "evt_paid_over_e2e_1",
+            "event_type": "invoice.paid_over",
+            "version": 1,
+            "occurred_at": NOW,
+            "data": {
+                "invoice_id": "inv_paid_over_e2e_1",
+                "status": "paid_over",
+                "is_test": True,
+                "order": {"external_id": payment.token, "amount": "100.00", "currency": "USD"},
+                "payment": {"currency": "USDT", "expected": "100.00", "paid": "105.00"},
+            },
+        },
+    )
+    resp = provider.process_data(payment, req_paid_over)
+    assert resp.status_code == 200
+    payment.refresh_from_db()
+    assert payment.status == PaymentStatus.CONFIRMED
+    assert payment.attrs.paymos_invoice_status == "paid_over"
+
+    # 2. Full refund (explicit mode="full" and default BasePayment.refund()) MUST fail closed with 0 API calls
+    with pytest.raises(PaymentError) as exc_full:
+        provider.refund(payment, mode="full")
+    assert exc_full.value.code == "paid_over_full_refund_unsupported"
+
+    with pytest.raises(PaymentError) as exc_base:
+        payment.refund()
+    assert exc_base.value.code == "paid_over_full_refund_unsupported"
+    assert refund_requests == []
+
+    # 3. Explicit overpayment refund still succeeds and sends POST /v1/refunds with mode="overpayment"
+    refunded_overpayment = provider.refund(payment, mode="overpayment")
+    assert refunded_overpayment == Decimal("5.00")
+    assert len(refund_requests) == 1
+    assert refund_requests[0]["method"] == "POST"
+    assert refund_requests[0]["url"] == "https://api.paymos.io/v1/refunds"
+    assert refund_requests[0]["body"]["invoice_id"] == "inv_paid_over_e2e_1"
+    assert refund_requests[0]["body"]["mode"] == "overpayment"
+    payment.refresh_from_db()
+    assert payment.attrs.paymos_refund_withdrawal_id == "wdr_overpay_e2e_1"
+    assert payment.attrs.paymos_refund_mode == "overpayment"
+
